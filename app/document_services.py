@@ -1,5 +1,6 @@
 """Bounded local storage and cancellable project scans, without extra dependencies."""
 import hashlib
+from bisect import bisect_right
 import json
 import os
 import queue
@@ -120,13 +121,27 @@ class HistoryStore:
         self.prune()
 
     def prune(self):
-        entries = sorted(self.root.glob("*/*.md"), key=lambda p: p.stat().st_mtime)
-        total = sum(p.stat().st_size for p in entries)
-        for entry in entries:
+        if not self.root.is_dir():
+            return
+        entries, total = [], 0
+        with os.scandir(self.root) as folders:
+            for folder in folders:
+                if not folder.is_dir(follow_symlinks=False):
+                    continue
+                with os.scandir(folder.path) as files:
+                    for file in files:
+                        if not file.name.endswith(".md") or not file.is_file(follow_symlinks=False):
+                            continue
+                        stat = file.stat(follow_symlinks=False)
+                        total += stat.st_size
+                        entries.append((stat.st_mtime_ns, file.path, stat.st_size))
+        if total <= self.max_bytes:
+            return
+        for _, path, size in sorted(entries):
             if total <= self.max_bytes:
                 break
-            total -= entry.stat().st_size
-            entry.unlink(missing_ok=True)
+            Path(path).unlink(missing_ok=True)
+            total -= size
 
 
 def code_spans(content):
@@ -139,9 +154,16 @@ def code_spans(content):
             spans.append((start, offset + len(line))); opening = None
         offset += len(line)
     if opening: spans.append((start, len(content)))
-    spans.extend((m.start(), m.end()) for m in re.finditer(r"(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)", content)
-                 if not any(a <= m.start() < b for a, b in spans))
-    return spans
+    # Inline matches are disjoint. Search only the gaps between fenced blocks,
+    # keeping the ranges sorted for subsequent image and definition lookups.
+    inline = re.compile(r"(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)")
+    ranges, cursor = [], 0
+    for start, end in spans:
+        ranges.extend(m.span() for m in inline.finditer(content, cursor, start))
+        ranges.append((start, end))
+        cursor = end
+    ranges.extend(m.span() for m in inline.finditer(content, cursor))
+    return ranges
 
 
 _IMAGE = re.compile(r'''!\[(?:\\.|[^\]\\])*\]\(\s*(?P<md><[^>]+>|(?:\\.|[^\s()]|\([^()]*\))+)|<img\b[^>]*?\bsrc=["'](?P<html>[^"']+)|!\[[^\]]*\]\[(?P<ref>[^\]]*)\]|!\[(?P<shortcut>(?:\\.|[^\]\\])*)\](?![\[(])''', re.I)
@@ -149,12 +171,20 @@ _IMAGE = re.compile(r'''!\[(?:\\.|[^\]\\])*\]\(\s*(?P<md><[^>]+>|(?:\\.|[^\s()]|
 
 def image_references(content, source_dir):
     """Locations refer to destination text only, allowing exact in-place rewriting."""
+    if not re.search(r"!\[|<img\b", content, re.I):
+        return []
     excluded = code_spans(content)
+    starts = [start for start, _ in excluded]
+
+    def in_code(offset):
+        i = bisect_right(starts, offset) - 1
+        return i >= 0 and offset < excluded[i][1]
+
     definitions = {m[1].casefold(): m for m in re.finditer(r"(?m)^ {0,3}\[([^\]]+)\]:[ \t]*(<[^>]+>|\S+)", content)
-                   if not any(a <= m.start() < b for a, b in excluded)}
+                   if not in_code(m.start())}
     items, used = [], set()
     for match in _IMAGE.finditer(content):
-        if any(a <= match.start() < b for a, b in excluded):
+        if in_code(match.start()):
             continue
         if match.group("ref") is not None or match.group("shortcut") is not None:
             name = match.group("shortcut") if match.group("shortcut") is not None else match.group("ref") or re.match(r"!\[([^\]]*)", match[0])[1]
@@ -186,15 +216,18 @@ def image_references(content, source_dir):
     return items
 
 
-def relocate_images(content, source_dir, target_dir):
+def relocate_images(content, source_dir, target_dir, copied=None):
     if not source_dir or os.path.normcase(os.path.abspath(source_dir)) == os.path.normcase(os.path.abspath(target_dir)):
         return content
-    replacements, copied = [], {}
+    replacements = []
+    if copied is None:
+        copied = {}
     for item in image_references(content, source_dir):
         if item["status"] != "local" or not item["span"]:
             continue
         source = item["path"]
-        if source not in copied:
+        key = os.path.normcase(source)
+        if key not in copied:
             folder = Path(target_dir) / "images"
             folder.mkdir(parents=True, exist_ok=True)
             name = Path(source).name
@@ -204,11 +237,16 @@ def relocate_images(content, source_dir, target_dir):
                 destination = folder / name
             if os.path.normcase(str(destination)) != os.path.normcase(source):
                 shutil.copyfile(source, destination)
-            copied[source] = "images/" + quote(name, safe="-_.")
-        replacements.append((*item["span"], copied[source]))
-    for start, end, replacement in sorted(replacements, reverse=True):
-        content = content[:start] + replacement + content[end:]
-    return content
+            copied[key] = "images/" + quote(name, safe="-_.")
+        replacements.append((*item["span"], copied[key]))
+    if not replacements:
+        return content
+    parts, cursor = [], 0
+    for start, end, replacement in sorted(replacements):
+        parts.extend((content[cursor:start], replacement))
+        cursor = end
+    parts.append(content[cursor:])
+    return "".join(parts)
 
 
 def bundle_document(content, source_dir, destination, name="document.md"):

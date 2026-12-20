@@ -63,9 +63,16 @@ class WorkspaceStore:
 
     def remember_file(self, path):
         path = os.path.abspath(path)
-        self.state["recent"] = ([path] + [p for p in self.recent_files()
+        recent = self.recent_files()
+        if recent and recent[0] == path:
+            return
+        self.state["recent"] = ([path] + [p for p in recent
                                         if os.path.normcase(p) != os.path.normcase(path)])[:15]
-        self._commit()
+        try:
+            self._commit()
+        except OSError:
+            self.state["recent"] = recent
+            raise
 
     def clear_recent(self):
         self.state["recent"] = []

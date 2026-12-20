@@ -10,16 +10,15 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import t
+from .appearance import color_scheme, dialog_colors
 
 
 def style_dialog(dialog, theme):
     # File/folder pickers belong to the OS, including its navigation shortcuts.
     if isinstance(dialog, QFileDialog):
         return
-    dark = theme == "dark"
-    bg, panel, fg, muted, line, hover, accent, on_accent = (
-        ("#252522", "#20201e", "#e8e8e1", "#a1a197", "#41413a", "#33332e", "#e8e8e1", "#20201e") if dark else
-        ("#ffffff", "#f8f8f5", "#2d2d29", "#85857b", "#e5e5de", "#eeeee9", "#292925", "#ffffff"))
+    bg, panel, fg, muted, line, hover, accent, on_accent = dialog_colors(theme)
+    control = "#346bd4" if color_scheme() == "cool" else "#687c61"
     palette = dialog.palette()
     for role, color in ((QPalette.ColorRole.Window, bg), (QPalette.ColorRole.Base, panel),
                         (QPalette.ColorRole.Button, bg), (QPalette.ColorRole.Text, fg),
@@ -40,7 +39,7 @@ def style_dialog(dialog, theme):
         QLabel[role='muted'] {{ color: {muted}; }}
         QCheckBox, QRadioButton {{ spacing: 8px; }}
         QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {line}; border-radius: 4px; background: {panel}; }}
-        QCheckBox::indicator:checked {{ background: #687c61; border-color: #687c61; image: url("{check}"); }}
+        QCheckBox::indicator:checked {{ background: {control}; border-color: {control}; image: url("{check}"); }}
         QListView, QTreeView, QTableView, QTabWidget::pane {{ color: {fg}; background: {panel}; border: 1px solid {line}; border-radius: 7px; outline: 0; }}
         QAbstractItemView::item {{ min-height: 25px; padding: 3px; }}
         QAbstractItemView::item:selected {{ background: {hover}; color: {fg}; }}
@@ -64,7 +63,7 @@ def style_dialog(dialog, theme):
         QToolButton[role='stepper']:hover {{ background: {hover}; border-color: {muted}; }}
         QToolButton[role='stepper']:disabled {{ color: {muted}; background: {bg}; }}
         QProgressBar {{ border: none; background: {line}; border-radius: 3px; max-height: 5px; }}
-        QProgressBar::chunk {{ background: #8a9b81; border-radius: 3px; }}
+        QProgressBar::chunk {{ background: {control}; border-radius: 3px; }}
         QSplitter::handle {{ background: {bg}; width: 8px; height: 8px; }}
         QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
         QScrollBar::handle:vertical {{ background: {line}; min-height: 24px; border-radius: 4px; }}

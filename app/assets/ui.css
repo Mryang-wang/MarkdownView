@@ -28,6 +28,38 @@ html[data-theme="dark"] {
   --selection: #3a4436;
   --shadow: 0 8px 32px rgba(0, 0, 0, .25);
 }
+html[data-scheme="cool"] {
+  --canvas: #fff;
+  --surface: #f6f9fe;
+  --hover: #edf3fc;
+  --text: #1d293d;
+  --muted: #62748e;
+  --line: #e0e8f3;
+  --accent: #265ecb;
+  --on-accent: #fff;
+  --code: #f2f6fc;
+  --selection: #d8e8ff;
+  --rail: #90b5f5;
+  --thumb: #c6d3e5;
+  --thumb-hover: #9aafca;
+  --shadow: 0 10px 34px rgba(31, 58, 102, .10), 0 2px 6px rgba(31, 58, 102, .05);
+}
+html[data-scheme="cool"][data-theme="dark"] {
+  --canvas: #171d27;
+  --surface: #111722;
+  --hover: #263347;
+  --text: #e4ebf6;
+  --muted: #9faec5;
+  --line: #2e394b;
+  --accent: #93bcff;
+  --on-accent: #10213b;
+  --code: #212c3c;
+  --selection: #304e78;
+  --rail: #5479ad;
+  --thumb: #43536a;
+  --thumb-hover: #637b9c;
+  --shadow: 0 8px 32px rgba(0, 0, 0, .28);
+}
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
 body { display: flex; flex-direction: column; background: var(--canvas); color: var(--text); }
@@ -302,6 +334,9 @@ html[data-native-statusbar="true"] .mdview-stats-dialog { bottom: 12px; }
   #empty-hint p { font-size: 11px; }
   .empty-shortcuts { flex-direction: column; gap: 10px; }
 }
+@media (max-width: 300px) {
+  #vditor .vditor-toolbar { row-gap: 2px; }
+}
 @media (prefers-reduced-motion: reduce) {
   #vditor .vditor-toolbar__item > button { transition: none; }
 }
@@ -389,6 +424,35 @@ html[data-theme="dark"] ::highlight(mdv-comment-active) { background: #a28a4677;
 @media (max-width: 680px) {
   html[data-review-visible="true"] #vditor .vditor-content { margin-right: 0; }
   #mdv-review-panel { width: min(286px, 90vw); box-shadow: var(--shadow); }
+}
+html[data-scheme="cool"] #vditor {
+  --toolbar-icon-color: var(--muted);
+  --toolbar-icon-hover-color: var(--accent);
+}
+html[data-scheme="cool"] #vditor .vditor-reset a,
+html[data-scheme="cool"] #vditor .vditor-toolbar__item > button:is(:hover,.vditor-menu--current,[aria-pressed="true"]),
+html[data-scheme="cool"] #mdv-selection-toolbar button:is(:hover,[aria-expanded="true"],[aria-pressed="true"]) { color: var(--accent); }
+html[data-scheme="cool"] #vditor .vditor-reset blockquote,
+html[data-scheme="cool"] :is(#mdv-review-quote,.review-quote) { border-left-color: var(--rail); }
+html[data-scheme="cool"] .review-card.is-active { border-color: var(--rail); box-shadow: 0 0 0 1px var(--hover); }
+html[data-scheme="cool"] ::highlight(mdv-comments) { background: #6aa6ff29; text-decoration-color: var(--rail); }
+html[data-scheme="cool"] ::highlight(mdv-comment-active) { background: #699fff59; }
+html[data-scheme="cool"] ::highlight(mdv-found) { background: #d0f2fc; color: #153857; }
+html[data-scheme="cool"] ::highlight(mdv-active) { background: #265ecb; color: #fff; }
+html[data-scheme="cool"][data-theme="dark"] ::highlight(mdv-found) { background: #245362; color: #e6faff; }
+html[data-scheme="cool"][data-theme="dark"] ::highlight(mdv-active) { background: #93bcff; color: #10213b; }
+html[data-scheme="cool"] :is(.find-options,#vditor .vditor-reset) input[type="checkbox"] { accent-color: var(--accent); }
+html[data-scheme="cool"] ::-webkit-scrollbar-thumb { background: var(--thumb); }
+html[data-scheme="cool"] ::-webkit-scrollbar-thumb:hover { background: var(--thumb-hover); }
+html[data-scheme="cool"] ::-webkit-scrollbar-thumb:active { background: var(--muted); }
+html[data-scheme="cool"] .empty-icon { color: var(--accent); background: linear-gradient(145deg, var(--canvas), var(--hover)); }
+html[data-scheme="cool"] #mdv-toolbar-tooltip { background: #233049; }
+html[data-scheme="cool"] #mdv-toolbar-tooltip::before { border-bottom-color: #233049; }
+html[data-scheme="cool"] #mdv-toolbar-tooltip.mdv-toolbar-tooltip--above::before { border-top-color: #233049; }
+html[data-scheme="cool"][data-theme="dark"] #vditor .hljs-keyword { color: #bfa8ff; }
+html[data-scheme="cool"][data-theme="dark"] #vditor :is(.hljs-string,.hljs-title) { color: #9bd8d8; }
+@media (max-height: 400px) {
+  #empty-hint { display: none; }
 }
 /* Bound layout work while editing long documents, without removing any content. */
 @media screen {

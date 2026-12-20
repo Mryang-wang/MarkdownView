@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 # Qt WebEngine 在 Windows 上需要在 QApplication 创建前设置
 QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
+from app import __version__  # noqa: E402
 from app.single_instance import SingleInstance  # noqa: E402
 
 
@@ -24,17 +25,13 @@ def open_in_running_window(startup_window, files):
         target = next((window for window in startup_window.store.windows if not window._closed), None)
     if target is None:
         return
-    focused = target
-    for path in files:
-        tab = target.open_file(path)
-        if tab is not None:
-            focused = tab.window
-    focused.bring_to_front()
+    target.open_files(files).bring_to_front()
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("MarkdownView")
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("MarkdownView")
     # An explicitly isolated profile must not borrow real model credentials or UI settings.
     if os.environ.get("MDVIEW_DATA_DIR"):
@@ -57,8 +54,7 @@ def main():
 
     win = MainWindow(startup_file=paths[0] if paths else None, restore_session=True)
 
-    for path in paths[1:]:
-        win.open_file(path)
+    win.open_files(paths[1:])
     instance.set_handler(lambda files: open_in_running_window(win, files))
     win.show()
     return app.exec()

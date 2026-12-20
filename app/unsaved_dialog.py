@@ -1,5 +1,6 @@
 """与工作区主题一致的未保存修改提示，返回原有的保存/放弃/取消结果。"""
 from .i18n import t
+from .appearance import dialog_colors
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -17,11 +18,10 @@ class UnsavedChangesDialog(QDialog):
         self.setModal(True)
         self.setFixedWidth(536)
         dark = window._theme == "dark"
-        background, surface = ("#252522", "#2d2d29") if dark else ("#ffffff", "#f8f8f5")
-        text, muted = ("#e8e8e1", "#a1a197") if dark else ("#2d2d29", "#85857b")
-        border, hover = ("#41413a", "#383832") if dark else ("#e5e5de", "#eeeee9")
-        primary, on_primary = ("#e8e8e1", "#20201e") if dark else ("#292925", "#ffffff")
+        background, surface, text, muted, border, hover, primary, on_primary = dialog_colors(window._theme)
         primary_hover = "#ffffff" if dark else "#43433d"
+        if window._scheme == "cool":
+            primary_hover = "#b0d0ff" if dark else "#194eae"
         self.setStyleSheet(f"""
             QDialog#unsavedDialog {{ background: transparent; }}
             QFrame#unsavedCard {{ background: {background}; border: 1px solid {border}; border-radius: 14px; }}

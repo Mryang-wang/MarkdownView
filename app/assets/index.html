@@ -232,6 +232,7 @@
   var loadingContent = false;
   function notifyDirty() {
     if (loadingContent) { return; }
+    invalidateSaveSnapshot();
     if (bridge) { bridge.notifyDirty(); }
   }
 
@@ -494,7 +495,9 @@
       });
     },
     input: function () {
-      notifyDirty();
+      // Vditor delays input until its undo group closes. A save can finish
+      // first. Only ignore that late notification if the DOM is still intact.
+      if (!saveSnapshot || !saveSnapshot.confirmed || !snapshotIntact()) { notifyDirty(); }
       updateCounter();
       if (window.refreshFind) { window.refreshFind(); }
     }
@@ -594,7 +597,8 @@
     document.documentElement.style.setProperty("--document-zoom", String(zoom));
   };
 
-  window.setAppearance = function (theme, sidebarVisible, motionEnabled) {
+  window.setAppearance = function (theme, sidebarVisible, motionEnabled, scheme) {
+    document.documentElement.dataset.scheme = scheme === "warm" ? "warm" : "cool";
     document.documentElement.setAttribute("data-motion-enabled", String(motionEnabled !== false));
     document.documentElement.setAttribute("data-sidebar-visible", String(sidebarVisible));
     if (document.documentElement.getAttribute("data-theme") !== theme) {
@@ -604,6 +608,7 @@
   };
 
   window.setContent = function (md) {
+    invalidateSaveSnapshot();
     loadingContent = true;
     try { vditor.setValue(mdToEditor(window.loadReviewDocument(md)), true); window.reviewDocumentLoaded(); }
     finally { loadingContent = false; }
@@ -647,6 +652,37 @@
     });
   }
   window.currentMarkdown = currentMarkdown;
+  // Native typing and IME can mutate the document before the input callback.
+  // Review edits also invalidate the snapshot even without a DOM change.
+  var saveSnapshot = null;
+  var saveObserver = new MutationObserver(invalidateSaveSnapshot);
+  function invalidateSaveSnapshot() {
+    if (saveSnapshot) {
+      clearTimeout(saveSnapshot.expiry);
+      saveObserver.disconnect();
+      saveSnapshot = null;
+    }
+  }
+  function snapshotIntact() {
+    return saveSnapshot && saveSnapshot.root === vditor.vditor[vditor.getCurrentMode()].element &&
+      !saveObserver.takeRecords().length;
+  }
+  function watchSave(value, confirmed) {
+    invalidateSaveSnapshot();
+    var root = vditor.vditor[vditor.getCurrentMode()].element;
+    // Release abandoned snapshots. After a successful write only keep the
+    // guard through the remaining input debounce interval.
+    var delay = confirmed ? vditor.vditor.options.undoDelay + 100 : 30000;
+    saveSnapshot = {value: value, root: root, confirmed: confirmed, expiry: setTimeout(invalidateSaveSnapshot, delay)};
+    saveObserver.observe(root, {subtree: true, childList: true, characterData: true, attributes: true});
+  }
+  window.captureSave = function () {
+    invalidateSaveSnapshot();
+    var value = currentMarkdown();
+    watchSave(value, false);
+    return value;
+  };
+  document.addEventListener("compositionstart", invalidateSaveSnapshot, true);
   window.prepareDocumentPrint = function (options) {
     window.clearDocumentPrint();
     window.documentPrintReady = false;
@@ -683,13 +719,14 @@
     var root = document.getElementById("mdv-print-root"); if (root) { root.remove(); }
     window.documentPrintReady = false;
   };
-  window.translationSource = function () {
+  window.translationSource = function (selectionOnly) {
     return withRestoredImgSrc(function () {
-      var full = editorToMd(vditor.getValue()), selected = "";
+      var full = selectionOnly ? "" : editorToMd(vditor.getValue()), selected = "";
       var selection = window.getSelection(), mode = vditor.getCurrentMode();
       var root = vditor.vditor[mode].element;
       if (selection && selection.rangeCount && !selection.isCollapsed) {
         var range = selection.getRangeAt(0);
+        if (!/[^\s\u200b\u2060]/.test(selection.toString())) { return {full: full, selection: ""}; }
         if (document.getElementById("mdv-translation-reader").contains(range.commonAncestorContainer)) {
           selected = selection.toString();
         } else if (root.contains(range.commonAncestorContainer)) {
@@ -746,18 +783,21 @@
     updateCounter();
   };
   window.notifyEdited = notifyDirty;
-  window.markCleanIfUnchanged = function (saved) {
-    if (currentMarkdown() === saved) { window.markClean(); }
-    else { notifyDirty(); }
+  window.markCleanIfUnchanged = function (saved, relocated) {
+    var same = saveSnapshot && saveSnapshot.value === saved && snapshotIntact();
+    invalidateSaveSnapshot();
+    if (!same && currentMarkdown() !== saved) { return false; }
+    if (relocated !== undefined) { window.applySavedContent(relocated); }
+    watchSave(relocated === undefined ? saved : relocated, true);
+    return true;
   };
   window.applySavedContent = function (saved) {
     var scroll = window.getEditorPosition();
-    vditor.setValue(mdToEditor(window.loadReviewDocument(saved)));
-    window.reviewDocumentLoaded();
-    scanImages();
-    updateCounter();
+    loadingContent = true;
+    try { vditor.setValue(mdToEditor(window.loadReviewDocument(saved))); window.reviewDocumentLoaded(); }
+    finally { loadingContent = false; }
+    scanImages(); updateCounter();
     window.restorePosition(scroll);
-    window.markClean();
   };
 
   // Python 选完图片后回调：在光标处插入相对路径图片
@@ -772,11 +812,11 @@
   };
 
   window.requestSave = function () {
-    if (bridge) { bridge.requestSave(currentMarkdown()); }
+    if (bridge) { bridge.requestSave(window.captureSave()); }
   };
 
   window.requestSaveAs = function () {
-    if (bridge) { bridge.requestSaveAs(currentMarkdown()); }
+    if (bridge) { bridge.requestSaveAs(window.captureSave()); }
   };
 
   window.requestExport = function () {

@@ -9,7 +9,7 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QSettings, QTimer, Qt, Q
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDialog, QFileDialog, QInputDialog, QMenu, QMessageBox
 
-from .document_services import HistoryStore, TEXT_SUFFIXES
+from .document_services import HistoryStore, TEXT_SUFFIXES, relocate_images
 from .i18n import t
 from .workspace_dialogs import (CompareDialog, ImagesDialog, NavigateDialog, PreferencesDialog,
                                 READING_DEFAULTS, TemplateDialog, preferences)
@@ -318,48 +318,95 @@ class WorkspaceFeatures(QObject):
         if os.path.abspath(source) == os.path.abspath(destination): return
         if os.path.exists(destination): raise ValueError(t("目标文件已存在，请使用其他名称。"))
         if not os.path.isfile(source): raise ValueError(t("仅支持移动文件。"))
+        source = os.path.abspath(source)
+        destination = os.path.abspath(destination)
+        stamp = self.window._file_stamp(source)
+        opened = [tab for owner in self.window.store.windows if not owner._closed
+                  for tab in owner._tab_list if tab.filepath and os.path.normcase(tab.filepath) == os.path.normcase(source)]
+        if any(getattr(tab, "external_changed", False) or
+               (tab.file_stamp is not None and tab.file_stamp != stamp) for tab in opened):
+            raise ValueError(t("文件已在外部修改，请先完成外部修改对比，再移动或重命名。"))
         import shutil
         # Relocate references on disk too, including documents that are not open.
         # Exclusively create the destination so a late file creation cannot be overwritten.
-        content = None
-        if os.path.dirname(source) != os.path.dirname(destination) and Path(source).suffix.lower() in TEXT_SUFFIXES:
+        old_dir, new_dir = os.path.dirname(source), os.path.dirname(destination)
+        content, copied = None, {}
+        if os.path.normcase(old_dir) != os.path.normcase(new_dir) and Path(source).suffix.lower() in TEXT_SUFFIXES:
             try: content = Path(source).read_text(encoding="utf-8-sig")
             except UnicodeError: pass
         if content is None:
             shutil.move(source, destination)
         else:
-            content = self.window._relocate_images(content, os.path.dirname(source), os.path.dirname(destination))
-            with open(destination, "x", encoding="utf-8", newline="\n") as stream:
-                stream.write(content); stream.flush(); os.fsync(stream.fileno())
-            shutil.copystat(source, destination)
-            os.unlink(source)
+            content = relocate_images(content, old_dir, new_dir, copied)
+            stream = open(destination, "x", encoding="utf-8", newline="\n")
+            try:
+                with stream:
+                    stream.write(content); stream.flush(); os.fsync(stream.fileno())
+                shutil.copystat(source, destination)
+                if self.window._file_stamp(source) != stamp:
+                    raise ValueError(t("文件已再次变化"))
+                os.unlink(source)
+            except (OSError, ValueError):
+                Path(destination).unlink(missing_ok=True)
+                raise
         history = self.history_store()
         old_history, new_history = history.directory(source), history.directory(destination)
         if old_history.exists() and not new_history.exists():
             try: old_history.rename(new_history)
             except OSError as error: self.window.statusBar().showMessage(str(error), 6000)
-        for owner in self.window.store.windows:
-            for tab in owner._tab_list:
-                if tab.filepath and os.path.normcase(tab.filepath) == os.path.normcase(source):
-                    # Keep image resolution based on the source directory until saved.
-                    old_dir = tab.file_dir()
-                    tab.filepath = os.path.abspath(destination)
-                    if tab.pending_file: tab.pending_file = tab.filepath
-                    tab.file_stamp = owner._file_stamp(tab.filepath)
-                    tab.external_changed = False
-                    if old_dir != os.path.dirname(destination):
-                        if tab.ready:
-                            def relocated(content, tab=tab, owner=owner, old_dir=old_dir):
-                                if tab not in owner._tab_list or owner._closed: return
-                                try:
-                                    converted = owner._relocate_images(content, old_dir, os.path.dirname(tab.filepath))
-                                    if converted != content: tab.js("window.setContent(%s); window.notifyEdited();" % json.dumps(converted))
-                                    owner._sync_md_dir(tab)
-                                except OSError as error: QMessageBox.warning(owner, t("图片复制失败"), str(error))
-                            tab.view.page().runJavaScript("window.currentMarkdown()", relocated)
-                        else: owner._sync_md_dir(tab)
-                    owner._remember_file(tab.filepath)
-            owner._update_titles(); owner.features.watch()
+        for tab in opened:
+            owner = tab.window
+            tab.filepath = destination
+            if tab.pending_file:
+                tab.pending_file = destination
+            tab.file_stamp = owner._file_stamp(destination)
+            tab.save_serial += 1
+            if content is not None:
+                if tab.cached_content is not None:
+                    tab.cached_content = content
+                if tab.ready:
+                    self.sync_moved_images(tab, old_dir, copied)
+            if tab.dirty:
+                tab.backup_timer.start()
+            owner._remember_file(destination)
+            owner._update_titles()
+            owner.features.watch()
+            owner._schedule_session()
+
+    @staticmethod
+    def sync_moved_images(tab, old_dir, copied):
+        """Reuse the disk copy map, including when there are unsaved images."""
+        serial = tab.save_serial
+
+        def active():
+            return (not tab.window._closed and tab in tab.window._tab_list
+                    and tab.ready and tab.save_serial == serial)
+
+        def applied(ok):
+            if not active():
+                return
+            if ok is False:
+                # Input arrived while copying. Never replace a newer edit.
+                tab.view.page().runJavaScript("window.captureSave()", convert)
+                return
+            tab.window._sync_md_dir(tab)
+            if tab.dirty:
+                tab.backup_timer.start()
+
+        def convert(value):
+            if not active() or not isinstance(value, str):
+                return
+            try:
+                updated = relocate_images(value, old_dir, tab.file_dir(), copied)
+            except OSError as error:
+                QMessageBox.warning(tab.window, t("图片复制失败"), str(error))
+                return
+            tab.verify_saved_text(value, updated, applied)
+
+        if tab.dirty or copied:
+            tab.view.page().runJavaScript("window.captureSave()", convert)
+        else:
+            applied(True)
 
     def close(self):
         self.job_timer.stop()

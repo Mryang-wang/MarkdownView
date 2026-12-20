@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QSizePolicy, QToolButton, QVBoxLayout)
 
 from .i18n import t
+from .appearance import dialog_colors
 
 
 class ExportSuccessDialog(QDialog):
@@ -20,11 +21,10 @@ class ExportSuccessDialog(QDialog):
         self.setModal(True)
         self.setFixedWidth(min(536, window.screen().availableGeometry().width() - 32))
         dark = window._theme == "dark"
-        background, surface = ("#252522", "#2d2d29") if dark else ("#ffffff", "#f8f8f5")
-        text, muted = ("#e8e8e1", "#a1a197") if dark else ("#2d2d29", "#85857b")
-        border, hover = ("#41413a", "#383832") if dark else ("#e5e5de", "#eeeee9")
-        primary, on_primary = ("#e8e8e1", "#20201e") if dark else ("#292925", "#ffffff")
+        background, surface, text, muted, border, hover, primary, on_primary = dialog_colors(window._theme)
         success, success_bg = ("#b6cbb1", "#354031") if dark else ("#5d7957", "#edf3e9")
+        if window._scheme == "cool":
+            success, success_bg = primary, window._colors.selected
         self.setStyleSheet(f"""
             QDialog#exportSuccessDialog {{ background: transparent; }}
             QFrame#exportCard {{ background: {background}; border: 1px solid {border}; border-radius: 14px; }}

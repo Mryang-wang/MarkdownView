@@ -65,6 +65,8 @@ window.installSelectionToolbar = function (editor) {
     const pane = viewport().getBoundingClientRect();
     const width = Math.max(0, Math.min(innerWidth, pane.right) - Math.max(0, pane.left) - 16);
     if (!pane.height || width < 80) { hide(); return; }
+    // Range text avoids forcing layout of invisible previews on large selections.
+    actions.get("mdv-translate").disabled = !/[^\s\u200b\u2060]/.test(range.toString());
     savedRange = range.cloneRange(); savedMode = editor.getCurrentMode();
     const maxWidth = width + "px", resizing = bar.style.maxWidth !== maxWidth;
     const opening = bar.hidden;

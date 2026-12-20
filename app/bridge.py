@@ -42,11 +42,11 @@ class Bridge(QObject):
 
     @Slot(str)
     def requestSave(self, content):
-        self._tab.window.save_file(self._tab, content, save_as=False)
+        self._tab.window.save_file(self._tab, content, from_editor=True)
 
     @Slot(str)
     def requestSaveAs(self, content):
-        self._tab.window.save_file(self._tab, content, save_as=True)
+        self._tab.window.save_file(self._tab, content, save_as=True, from_editor=True)
 
     @Slot(str)
     def requestExport(self, content):

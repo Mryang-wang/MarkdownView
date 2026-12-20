@@ -53,7 +53,7 @@ class TranslationPanel(QObject):
 
     def open(self, snapshot, mode="selection"):
         # Reopening the same source retains progress; selecting new text starts a new task.
-        selected_mode = "selection" if mode != "full" and snapshot.get("selection", "").strip() else "full"
+        selected_mode = "full" if mode == "full" else "selection"
         source = snapshot.get(selected_mode, "")
         if not source.strip():
             return

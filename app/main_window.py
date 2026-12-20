@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote
 from PySide6.QtCore import (
     QByteArray, QEvent, QEasingCurve, QParallelAnimationGroup, QPoint, QPropertyAnimation,
     QRect, QSettings, QSize, QTimer, QUrl, Qt, Signal, QBuffer, QIODevice)
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QPixmap, QRegion
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QPixmap, QRegion
 from PySide6.QtSvg import QSvgRenderer
 from shiboken6 import isValid
 from PySide6.QtWebChannel import QWebChannel
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QSplitter, QVBoxLayout, QWidget)
 
 from .bridge import Bridge
+from .appearance import color_scheme, colors
 from .exporter import ExportError, export_docx, find_pandoc, pandoc_version
 from .workspace_store import WorkspaceStore, atomic_write
 from .recovery_dialog import RecoveryDialog
@@ -435,6 +436,7 @@ class EditorTab:
         self.pending_draft = None
         self.scroll_position = 0
         self.revision = 0
+        self.save_serial = 0
         self.file_stamp = None
         self.autosave_paused = False
         self.initialized = False
@@ -460,7 +462,7 @@ class EditorTab:
         self.backup_timer.setInterval(1000)
         self.backup_timer.timeout.connect(lambda: self.window._checkpoint_tab(self))
         self.view.setPage(_Page(self.view))
-        self.view.page().setBackgroundColor(QColor("#20201e" if window._theme == "dark" else "#ffffff"))
+        self.view.page().setBackgroundColor(QColor(window._colors.canvas))
         settings = self.view.settings()
         settings.setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
@@ -493,6 +495,12 @@ class EditorTab:
             self.ensure_loaded()
         else:
             self.view.page().runJavaScript(code)
+
+    def verify_saved_text(self, original, relocated, callback):
+        args = json.dumps(original, ensure_ascii=False)
+        if relocated != original:
+            args += ", " + json.dumps(relocated, ensure_ascii=False)
+        self.view.page().runJavaScript("window.markCleanIfUnchanged(%s)" % args, callback)
 
     def show_file_error(self, reason, detail=""):
         self.file_error = reason
@@ -534,6 +542,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._tab_list = []
         self._detached_windows = set()
+        self._exit_discards = {}
         self._was_maximized_before_fullscreen = False
         self._title_drag_start = None
         self._resize_drag_edges = Qt.Edge(0)
@@ -547,6 +556,8 @@ class MainWindow(QMainWindow):
         self._resize_timer.timeout.connect(self._apply_pending_resize)
         install_qt_language()
         self._theme = QSettings().value("appearance/theme", "light", type=str)
+        self._scheme = color_scheme()
+        self._colors = colors(self._scheme, self._theme)
         from .dialog_theme import install_dialog_theme
         install_dialog_theme()
         self.store = WorkspaceStore.shared()
@@ -623,14 +634,17 @@ class MainWindow(QMainWindow):
             if folder and os.path.isdir(folder):
                 self.open_project_folder(folder)
         self._restoring = False
+        self._update_titles()
+        self._refresh_editor_status()
         if restore_session and not self.store.recovery_offered:
             self.store.recovery_offered = True
             QTimer.singleShot(1200, self._offer_recovery)
 
     # ---------- 窗口几何：普通窗口、居中、约占屏幕 75% ----------
     def _current_changed(self, _index):
-        self._update_titles()
-        self._refresh_editor_status()
+        if not self._restoring:
+            self._update_titles()
+            self._refresh_editor_status()
         self._schedule_session()
         # Coalesce intermediate selections during multi-file opening/restoration.
         self._activation_timer.start(0)
@@ -726,9 +740,14 @@ class MainWindow(QMainWindow):
         if tab not in self._tab_list or not tab.ready or not tab.dirty or self._closed:
             return
         revision = tab.revision
+        serial = tab.save_serial
+
+        def can_autosave():
+            return (self._autosave_action.isChecked() and tab.filepath and tab not in self._exit_discards
+                    and not tab.close_after_save and not tab.quit_after_save and not tab.autosave_paused)
 
         def received(content):
-            if tab not in self._tab_list or not tab.dirty or self._closed:
+            if tab not in self._tab_list or not tab.dirty or self._closed or serial != tab.save_serial:
                 return
             if tab.revision != revision:
                 tab.backup_timer.start()
@@ -742,15 +761,14 @@ class MainWindow(QMainWindow):
                 tab.backup_timer.start(5000)
                 return
             self._schedule_session()
-            if (self._autosave_action.isChecked() and tab.filepath
-                    and not tab.autosave_paused):
+            if can_autosave():
                 if self._file_stamp(tab.filepath) != tab.file_stamp:
                     tab.autosave_paused = True
                     self.statusBar().showMessage(t("文件已在外部修改，自动保存已暂停；当前内容已备份为草稿。"), 8000)
                 else:
                     self.save_file(tab, content, automatic=True)
 
-        tab.view.page().runJavaScript("window.currentMarkdown()", received)
+        tab.view.page().runJavaScript("window.captureSave()" if can_autosave() else "window.currentMarkdown()", received)
 
     def _remove_draft(self, tab, remove_assets=False):
         try:
@@ -813,6 +831,23 @@ class MainWindow(QMainWindow):
                     return tab
         return self.new_tab(filepath=path)
 
+    def open_files(self, paths):
+        focused = self
+        if not paths:
+            return focused
+        self._restoring = True
+        try:
+            for path in paths:
+                tab = self.open_file(path)
+                if tab is not None:
+                    focused = tab.window
+        finally:
+            self._restoring = False
+            self._update_titles()
+            self._refresh_editor_status()
+            self._schedule_session()
+        return focused
+
     def bring_to_front(self):
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
@@ -846,7 +881,8 @@ class MainWindow(QMainWindow):
         tab.recovery_origin = record.get("path") or record.get("origin")
         tab.resource_dir = record.get("resource_dir")
         tab.scroll_position = record.get("scroll", 0)
-        self._update_titles()
+        # A recovered backup belongs to this tab even while its page is queued.
+        self.set_dirty(tab, True)
         return tab
 
     def report_position(self, tab, position):
@@ -882,9 +918,9 @@ class MainWindow(QMainWindow):
             "moon": '<path d="M20.5 13A9 9 0 0 1 11 3.5 9 9 0 1 0 20.5 13Z"/>',
             "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5"/>',
         }
-        color = color or ("#c5c5c0" if self._theme == "dark" else "#66665f")
+        color = color or self._colors.icon
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-               f'fill="none" stroke="{color}" stroke-width="1.6" '
+                f'fill="none" color="{color}" stroke="{color}" stroke-width="1.6" '
                f'stroke-linecap="round" stroke-linejoin="round">{paths[name]}</svg>')
         pixmap = QPixmap(40, 40)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -1011,12 +1047,12 @@ class MainWindow(QMainWindow):
         self.tab_bar.hide()
 
     def _apply_chrome_style(self):
-        """原生窗口和网页共用浅暖灰 / 炭灰配色。"""
+        """Apply the same appearance to the workspace and open editor pages."""
         dark = self._theme == "dark"
-        bg, panel, text, muted, border, hover, selected = (
-            ("#20201e", "#181816", "#efefeb", "#9b9b93", "#333330", "#30302c", "#393933")
-            if dark else
-            ("#ffffff", "#f5f5f2", "#272724", "#83837b", "#e7e7e2", "#ebebe6", "#e6e6df"))
+        self._colors = colors(self._scheme, self._theme)
+        bg, panel, text, muted, border, hover, selected, icon, accent, _ = self._colors
+        cool = self._scheme == "cool"
+        primary = accent if cool else text
         self.centralWidget().set_colors(bg, panel, border)
         self.setStyleSheet(f"""
             QWidget {{ color: {text}; font-family: 'Segoe UI', 'Microsoft YaHei'; font-size: 12px; }}
@@ -1046,7 +1082,7 @@ class MainWindow(QMainWindow):
             QLabel#sectionCaption {{ color: {muted}; padding-left: 8px; font-size: 11px; }}
             QLabel#documentCount {{ color: {muted}; font-size: 10px; padding-right: 8px; }}
             QToolButton#sidebarAction {{ text-align: left; padding: 0 10px; font-size: 12px; }}
-            QToolButton#sidebarAction[primaryAction="true"] {{ background: {bg}; border: 1px solid {border}; font-weight: 600; }}
+            QToolButton#sidebarAction[primaryAction="true"] {{ background: {bg}; color: {primary}; border: 1px solid {border}; border-radius: 8px; font-weight: 600; }}
             QToolButton#sidebarAction[primaryAction="true"]:hover {{ background: {hover}; }}
             QToolButton#sidebarAction::menu-indicator {{ image: none; }}
             QToolButton#themeAction {{ text-align: left; padding: 0 10px;
@@ -1091,26 +1127,36 @@ class MainWindow(QMainWindow):
         self.tab_bar.setFixedHeight(30)
         self._sync_window_controls()
         for name, button in self._sidebar_buttons.items():
-            button.setIcon(self._ui_icon(name))
+            button.setIcon(self._ui_icon(name, primary if cool and name == "new" else icon))
         self._sidebar_collapse_button.setIcon(self._ui_icon("sidebar"))
         self._theme_button.setIcon(self._ui_icon("sun" if dark else "moon"))
         self._theme_button.setText(t("浅色模式") if dark else t("深色模式"))
         self._theme_button.setToolTip(t("切换浅色主题") if dark else t("切换深色主题"))
+        self._scheme_actions[self._scheme].setChecked(True)
         self._document_icon = self._ui_icon("file")
+        self._selected_icon = self._ui_icon("file", accent) if cool else self._document_icon
         self.project_explorer.set_icons(self._ui_icon, muted)
         for i in range(self.document_list.count()):
             row = self.document_list.itemWidget(self.document_list.item(i))
             if row:
-                row.icon_label.setPixmap(self._document_icon.pixmap(16, 16))
+                self._style_document_row(row, i)
         for tab in self._tab_list:
             self._sync_document_ui(tab)
 
     def toggle_theme(self):
-        theme = "light" if self._theme == "dark" else "dark"
+        self._set_appearance("light" if self._theme == "dark" else "dark", self._scheme)
+
+    def set_color_scheme(self, scheme):
+        if scheme in ("cool", "warm"):
+            self._set_appearance(self._theme, scheme)
+
+    def _set_appearance(self, theme, scheme):
         QSettings().setValue("appearance/theme", theme)
-        for window in QApplication.topLevelWidgets():
-            if isinstance(window, MainWindow):
+        QSettings().setValue("appearance/colorScheme", scheme)
+        for window in self.store.windows:
+            if not window._closed:
                 window._theme = theme
+                window._scheme = scheme
                 window._apply_chrome_style()
         from .dialog_theme import refresh_dialog_themes
         refresh_dialog_themes(theme)
@@ -1129,8 +1175,8 @@ class MainWindow(QMainWindow):
         self._schedule_session()
 
     def _sync_document_ui(self, tab):
-        appearance = (self._theme, self._sidebar_action.isChecked(), language(), motion_enabled())
-        canvas = QColor("#20201e" if self._theme == "dark" else "#ffffff")
+        appearance = (self._theme, self._sidebar_action.isChecked(), language(), motion_enabled(), self._scheme)
+        canvas = QColor(self._colors.canvas)
         if tab.view.page().backgroundColor() != canvas:
             tab.view.page().setBackgroundColor(canvas)
         if tab.file_error:
@@ -1139,8 +1185,8 @@ class MainWindow(QMainWindow):
         if tab.ready and tab.appearance != appearance:
             language_changed = tab.appearance is None or tab.appearance[2] != appearance[2]
             tab.appearance = appearance
-            tab.js("window.setAppearance(%s, %s, %s);" % (
-                json.dumps(appearance[0]), json.dumps(appearance[1]), json.dumps(appearance[3])))
+            tab.js("window.setAppearance(%s, %s, %s, %s);" % (
+                json.dumps(appearance[0]), json.dumps(appearance[1]), json.dumps(appearance[3]), json.dumps(self._scheme)))
             if language_changed:
                 tab.js("window.setLanguage(%s, %s);" % (json.dumps(appearance[2]), json.dumps(_TRANSLATIONS)))
 
@@ -1531,7 +1577,7 @@ class MainWindow(QMainWindow):
         edit_menu.addSeparator()
         translation_action = edit_menu.addAction(t("翻译…"))
         translation_action.setShortcut("Ctrl+Alt+T")
-        translation_action.setToolTip(t("使用自己的语言模型翻译选区或全文"))
+        translation_action.setToolTip(t("翻译选中内容…"))
         translation_action.triggered.connect(lambda: self.open_translation(self.current_tab()))
         self._document_actions.append(translation_action)
         immersive_action = edit_menu.addAction(t("全文翻译模式"))
@@ -1576,6 +1622,15 @@ class MainWindow(QMainWindow):
 
         settings_menu = self.menuBar().addMenu(t("设置(&S)"))
         settings_menu.addAction(t("翻译模型设置…"), self.translation_settings)
+        self._scheme_menu = settings_menu.addMenu(t("界面配色"))
+        self._scheme_actions = {}
+        group = QActionGroup(self._scheme_menu)
+        for scheme, name in (("cool", "冷白"), ("warm", "暖灰")):
+            action = self._scheme_menu.addAction(t(name))
+            action.setCheckable(True)
+            group.addAction(action)
+            action.triggered.connect(lambda _checked, value=scheme: self.set_color_scheme(value))
+            self._scheme_actions[scheme] = action
         language_menu = settings_menu.addMenu(t("语言"))
         self._language_actions = {}
         for code, label in (("zh_CN", "简体中文"), ("en", "English")):
@@ -1592,7 +1647,8 @@ class MainWindow(QMainWindow):
         help_menu.addAction(act_about)
         self._main_menus = (file_menu, edit_menu, view_menu, settings_menu, help_menu)
 
-        for menu in (file_menu, self._recent_menu, edit_menu, view_menu, settings_menu, language_menu, help_menu):
+        for menu in (file_menu, self._recent_menu, edit_menu, view_menu, settings_menu,
+                     self._scheme_menu, language_menu, help_menu):
             menu.setToolTipsVisible(True)
             menu.aboutToHide.connect(QToolTip.hideText)
 
@@ -1614,13 +1670,14 @@ class MainWindow(QMainWindow):
                 window._sync_document_ui(tab)
 
     def _show_about(self):
+        from . import __version__
         pandoc = find_pandoc()
         ver = pandoc_version(pandoc) if pandoc else t("未安装")
         QMessageBox.about(
             self, t("关于 MarkdownView"),
-            t("<b>MarkdownView</b> — 类 Typora 的 Markdown 编辑器<br>"
-            "多标签页 · 所见即所得（Vditor IR 模式）· KaTeX 公式渲染<br>"
-            f"DOCX 导出引擎：{ver}"))
+            t("<b>MarkdownView {0}</b> — 类 Typora 的 Markdown 编辑器<br>"
+              "多标签页 · 所见即所得（Vditor IR 模式）· KaTeX 公式渲染<br>"
+              "DOCX 导出引擎：{1}").format(__version__, ver))
 
     # ---------- 标签页管理 ----------
     def translation_settings(self):
@@ -1645,7 +1702,11 @@ class MainWindow(QMainWindow):
                 return
             try:
                 snapshot = json.loads(value)
-                if not snapshot.get("full", "").strip():
+                if not isinstance(snapshot, dict):
+                    return
+                if not snapshot.get(mode, "").strip():
+                    if mode == "selection":
+                        self.statusBar().showMessage(t("请先选中要翻译的文字。全文翻译请使用“全文翻译模式”。"), 5000)
                     return
             except (ValueError, TypeError):
                 return
@@ -1654,7 +1715,8 @@ class MainWindow(QMainWindow):
                 tab.translation = TranslationPanel(tab)
             tab.translation.open(snapshot, mode)
 
-        tab.view.page().runJavaScript("JSON.stringify(window.translationSource())", received)
+        tab.view.page().runJavaScript("JSON.stringify(window.translationSource(%s))" %
+                                      json.dumps(mode == "selection"), received)
 
     def open_translated_document(self, content, source_dir, name):
         tab = self.new_tab()
@@ -1683,9 +1745,17 @@ class MainWindow(QMainWindow):
         index = self.tabs.addTab(tab.view, tab.display_name())
         self.tabs.setCurrentIndex(index)
         self._activation_timer.start(0)
-        self._update_titles()
         self._schedule_session()
         return tab
+
+    def _style_document_row(self, row, index):
+        active = index == self.tabs.currentIndex() and self._scheme == "cool"
+        state = (self._scheme, self._theme, active)
+        if getattr(row, "style_state", None) == state:
+            return
+        row.style_state = state
+        row.icon_label.setPixmap((self._selected_icon if active else self._document_icon).pixmap(16, 16))
+        row.name_label.setStyleSheet(f"color: {self._colors.accent}; font-weight: 600;" if active else "")
 
     def _create_document_row(self, item):
         row = QWidget(self.document_list)
@@ -1941,8 +2011,7 @@ class MainWindow(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(
             self, t("打开 Markdown 文件"), self.project_explorer.root_path,
             t("Markdown 文件 (*.md *.markdown);;所有文件 (*)"))
-        for path in paths:
-            self.open_file(path)
+        self.open_files(paths)
 
     def open_project_dialog(self):
         folder = QFileDialog.getExistingDirectory(
@@ -1957,7 +2026,7 @@ class MainWindow(QMainWindow):
             return
         first_open = not self.project_explorer.root_path
         self.project_explorer.set_folder(path)
-        self.project_explorer.set_icons(self._ui_icon, "#9b9b93" if self._theme == "dark" else "#83837b")
+        self.project_explorer.set_icons(self._ui_icon, self._colors.muted)
         self._close_project_action.setEnabled(True)
         self._sidebar_action.setChecked(True)
         if first_open:
@@ -1972,9 +2041,16 @@ class MainWindow(QMainWindow):
         self._close_project_action.setEnabled(False)
         QSettings().remove("files/projectFolder")
 
-    def save_file(self, tab, content, save_as=False, automatic=False):
-        if tab.file_error:
+    def _cancel_pending_close(self, tab):
+        if tab.quit_after_save:
+            self._exit_discards.clear()
+        tab.close_after_save = tab.quit_after_save = False
+
+    def save_file(self, tab, content, save_as=False, automatic=False, from_editor=False):
+        if self._closed or tab not in self._tab_list or tab.file_error:
             return
+        revision = tab.revision
+        original = content
         path = tab.filepath
         if save_as or not path:
             dialog = QFileDialog(
@@ -1986,26 +2062,34 @@ class MainWindow(QMainWindow):
             # Apply the suffix inside the chooser so its overwrite confirmation
             # checks the final .md path before we write any content.
             dialog.setDefaultSuffix("md")
-            path = dialog.selectedFiles()[0] if dialog.exec() else ""
+            selected = dialog.selectedFiles() if dialog.exec() else []
             dialog.deleteLater()
-            if not path:
-                tab.close_after_save = False
-                tab.quit_after_save = False
+            if not selected or not selected[0]:
+                self._cancel_pending_close(tab)
                 return
+            path = selected[0]
         old_dir = tab.file_dir()
         path = os.path.abspath(path)
-        if (not automatic and tab.filepath and os.path.normcase(path) == os.path.normcase(tab.filepath)
-                and self._file_stamp(path) != tab.file_stamp):
-            self.features.compare_external(tab, content)
-            tab.close_after_save = tab.quit_after_save = False
+        same_file = tab.filepath and os.path.normcase(path) == os.path.normcase(tab.filepath)
+        if same_file and (getattr(tab, "external_changed", False) or self._file_stamp(path) != tab.file_stamp):
+            if automatic:
+                self.features.check_external()
+                return
+            self.features.compare_external(tab, original)
+            self._cancel_pending_close(tab)
             return
+        copied = {}
         try:
-            content = self._relocate_images(content, old_dir, os.path.dirname(path))
+            content = self._relocate_images(content, old_dir, os.path.dirname(path), copied)
             if os.path.isfile(path):
                 try:
                     self.features.snapshot(path, Path(path).read_text(encoding="utf-8-sig"), automatic)
                 except UnicodeError:
                     pass
+            if same_file and self._file_stamp(path) != tab.file_stamp:
+                self.features.check_external()
+                self._cancel_pending_close(tab)
+                return
             atomic_write(path, content)
         except OSError as e:
             if automatic:
@@ -2013,8 +2097,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(t(f"自动保存失败，草稿已备份：{e}"), 8000)
             else:
                 QMessageBox.warning(self, t("保存失败"), t(f"无法写入文件：\n{e}"))
-            tab.close_after_save = False
-            tab.quit_after_save = False
+            self._cancel_pending_close(tab)
             return
         tab.filepath = os.path.abspath(path)
         tab.file_stamp = self._file_stamp(path)
@@ -2022,15 +2105,51 @@ class MainWindow(QMainWindow):
         tab.external_changed = False
         self.features.snapshot(path, content, automatic)
         self.features.watch()
-        if old_dir and os.path.normcase(old_dir) != os.path.normcase(os.path.dirname(path)):
-            tab.js("window.applySavedContent(%s)" % json.dumps(content))
-        else:
-            tab.js("window.markCleanIfUnchanged(%s)" % json.dumps(content))
-        self._sync_md_dir(tab)
-        self.set_dirty(tab, False)
-        self._remove_draft(tab)
         self._remember_file(path)
         self._schedule_session()
+        tab.save_serial += 1
+        serial = tab.save_serial
+        moved = old_dir and os.path.normcase(old_dir) != os.path.normcase(os.path.dirname(path))
+
+        def verified(unchanged, rechecked=False):
+            nonlocal revision
+            owner = tab.window
+            if owner._closed or tab not in owner._tab_list or serial != tab.save_serial:
+                return
+            if unchanged is True and tab.revision != revision and not rechecked:
+                # An input notification can cross the browser's reply. Confirm
+                # the latest revision once before clearing a draft or closing.
+                revision = tab.revision
+                tab.verify_saved_text(content, content, lambda same: verified(same, True))
+                return
+            if unchanged is not True or tab.revision != revision:
+                owner._cancel_pending_close(tab)
+                owner.set_dirty(tab, True)
+                if moved and unchanged is not True:
+                    # Save As succeeded on disk, but a later edit still refers
+                    # to the old directory. Rebase the latest text, never replace it.
+                    owner.features.sync_moved_images(tab, old_dir, copied)
+                elif moved or not old_dir:
+                    owner._sync_md_dir(tab)
+                return
+            if moved or not old_dir:
+                owner._sync_md_dir(tab)
+            if not tab.ever_edited:
+                tab.cached_content = content
+            owner._finish_save(tab, automatic)
+
+        if from_editor or automatic:
+            tab.verify_saved_text(original, content, verified)
+        else:
+            # Programmatic writes may supply a replacement document, with no
+            # outstanding browser snapshot to acknowledge.
+            if moved:
+                tab.js("window.applySavedContent(%s)" % json.dumps(content))
+            verified(True)
+
+    def _finish_save(self, tab, automatic):
+        self.set_dirty(tab, False)
+        self._remove_draft(tab)
         if not automatic:
             self.statusBar().showMessage(t(f"已保存：{tab.filepath}"), 4000)
         # 保存后的挂起动作
@@ -2374,9 +2493,9 @@ class MainWindow(QMainWindow):
         return {"path": "images/" + quote(filename, safe="-_."), "alt": base.replace("[", "").replace("]", "")}
 
     @staticmethod
-    def _relocate_images(content, source_dir, target_dir):
+    def _relocate_images(content, source_dir, target_dir, copied=None):
         from .document_services import relocate_images
-        return relocate_images(content, source_dir, target_dir)
+        return relocate_images(content, source_dir, target_dir, copied)
 
     # ---------- 打开链接 ----------
     def open_url(self, tab, url):
@@ -2430,6 +2549,7 @@ class MainWindow(QMainWindow):
             if row is None:
                 row = self._create_document_row(item)
             row.tab = tab
+            self._style_document_row(row, i)
             row.name_label.set_name(tab.display_name() + star)
             row.setToolTip(item.toolTip() + t("\n拖动可排序，拖出窗口可独立打开"))
             self._sync_document_ui(tab)
@@ -2443,11 +2563,12 @@ class MainWindow(QMainWindow):
     # ---------- 关闭窗口 ----------
     def closeEvent(self, event):
         for tab in list(self._tab_list):
-            if not tab.dirty:
+            if not tab.dirty or self._exit_discards.get(tab) == tab.revision:
                 continue
             self.tabs.setCurrentIndex(self._tab_list.index(tab))
             ret = UnsavedChangesDialog.ask(self, tab, closing_window=True)
             if ret == QMessageBox.StandardButton.Cancel:
+                self._exit_discards.clear()
                 event.ignore()
                 return
             if ret == QMessageBox.StandardButton.Save:
@@ -2456,8 +2577,16 @@ class MainWindow(QMainWindow):
                 tab.js("window.requestSave()")
                 event.ignore()
                 return
-            tab.dirty = False  # 放弃修改
-            self._remove_draft(tab, remove_assets=True)
+            # Commit discard decisions only after every prompt/save succeeded.
+            self._exit_discards[tab] = tab.revision
+        if any(tab.dirty and self._exit_discards.get(tab) != tab.revision for tab in self._tab_list):
+            self._exit_discards.clear()
+            event.ignore()
+            return
+        for tab in self._exit_discards:
+            tab.dirty = False
+            tab.pending_draft = None
+        self._exit_discards.clear()
         others = [w for w in self.store.windows if w is not self and not w._closed]
         self._persist_session(exclude_self=bool(others))
         self.document_list.cancel_drag()
